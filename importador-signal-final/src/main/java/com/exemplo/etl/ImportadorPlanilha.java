@@ -20,7 +20,6 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.LocalDate;
@@ -54,22 +53,20 @@ public class ImportadorPlanilha {
     private static final int MAX_ERROS_NO_LOG = 100;
     private static final String ORIGEM_LOG = "ImportadorPlanilha";
 
-    private static final String SQL_ABRIR_IMPORTACAO =
-            "INSERT INTO importacao_planilha (fkUsuario, arquivo, dataa, status_importacao) "
-                    + "VALUES (?, ?, ?, 'EM_ANDAMENTO')";
-
-    private static final String SQL_FECHAR_IMPORTACAO =
-            "UPDATE importacao_planilha SET dataFim = ?, linhasLidas = ?, linhasSucesso = ?, "
-                    + "linhasErro = ?, status_importacao = ? WHERE idImportacao = ?";
+    private static int limiteTitulo = Integer.MAX_VALUE;
+    private static int limiteGeneros = Integer.MAX_VALUE;
+    private static int limiteMensagem = Integer.MAX_VALUE;
+    private static int truncadosTitulo;
+    private static int truncadosGeneros;
 
     private static final String SQL_INSERT_DADO =
-            "INSERT INTO dados_tratados (fkImportacao, linhaOrigem, titulo, disponivelGlobalmente, "
-                    + "dataLancamento, horasAssistidas, numeroAvaliacoes, nota, generos, palavrasChave, descricao) "
-                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+            "INSERT INTO dados_tratados (linhaOrigem, titulo, disponivelGlobalmente, dataLancamento, "
+                    + "horasAssistidas, avaliacoes, nota, generos, palavraChave, descricao) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     private static final String SQL_LOG =
-            "INSERT INTO historico_log (nivel_log, mensagem, origem, data_hora, fkUsuario) "
-                    + "VALUES (?, ?, ?, ?, ?)";
+            "INSERT INTO historico_log (nivel, mensagem, origem, dataRegistro) "
+                    + "VALUES (?, ?, ?, ?)";
 
     private static final String H_TITLE = "title";
     private static final String H_GLOBAL = "available globally?";
@@ -143,27 +140,18 @@ public class ImportadorPlanilha {
 
     public static void main(String[] args) {
         Path arquivo = Path.of(args.length > 0 ? args[0] : cfg("xlsx.path", "dados/Book.xlsx"));
-        int idUsuario = Integer.parseInt(cfg("import.usuario.id", "1"));
-        LocalDateTime inicio = LocalDateTime.now();
         Resultado res = new Resultado();
         String bucket = cfg("s3.bucket", "");
 
         String origem = bucket.isBlank() ? "'" + arquivo + "'" : "s3://" + bucket + "/" + cfg("s3.key", "");
-        log("INFO", "Iniciando importação de " + origem + " (usuário " + idUsuario + ").");
+        log("INFO", "Iniciando importação de " + origem + ".");
 
         try (Connection con = DriverManager.getConnection(DB_URL, DB_USER, DB_PASS)) {
             con.setAutoCommit(false);
             log("INFO", "Conexão com o banco estabelecida.");
 
-            boolean usuarioValido = false;
-            Integer idImportacao = null;
-
             try {
-                usuarioValido = usuarioExiste(con, idUsuario);
-                if (!usuarioValido) {
-                    throw new IllegalStateException("Usuário " + idUsuario
-                            + " não existe na tabela usuario (ajuste import.usuario.id).");
-                }
+                lerLimitesDasColunas(con);
                 if (!bucket.isBlank()) {
                     arquivo = baixarDoS3(bucket, cfg("s3.key", ""), cfg("s3.region", "us-east-1"));
                 }
@@ -171,12 +159,9 @@ public class ImportadorPlanilha {
                     throw new IllegalStateException("Arquivo não encontrado ou ilegível: " + arquivo.toAbsolutePath());
                 }
 
-                idImportacao = abrirImportacao(con, idUsuario, arquivo, inicio);
-                log("INFO", "Importação #" + idImportacao + " registrada em importacao_planilha.");
-
                 List<Registro> validos = new ArrayList<>();
                 extrair(arquivo, validos, res);
-                carregar(con, idImportacao, validos, res);
+                carregar(con, validos, res);
             } catch (Exception e) {
                 res.erroFatal = e.getClass().getSimpleName() + ": " + e.getMessage();
                 log("ERRO", "Falha fatal: " + res.erroFatal);
@@ -187,7 +172,7 @@ public class ImportadorPlanilha {
             }
 
             try {
-                finalizar(con, idImportacao, usuarioValido ? idUsuario : null, arquivo, res);
+                finalizar(con, arquivo, res);
             } catch (SQLException e) {
                 log("ERRO", "Não foi possível gravar o log no banco: " + e.getMessage());
             }
@@ -201,60 +186,41 @@ public class ImportadorPlanilha {
         }
     }
 
-    private static boolean usuarioExiste(Connection con, int idUsuario) throws SQLException {
-        try (PreparedStatement ps = con.prepareStatement("SELECT 1 FROM usuario WHERE idUsuario = ?")) {
-            ps.setInt(1, idUsuario);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next();
-            }
-        }
+    private static void lerLimitesDasColunas(Connection con) {
+        limiteTitulo = tamanhoColuna(con, "dados_tratados", "titulo");
+        limiteGeneros = tamanhoColuna(con, "dados_tratados", "generos");
+        limiteMensagem = tamanhoColuna(con, "historico_log", "mensagem");
     }
 
-    private static int abrirImportacao(Connection con, int idUsuario, Path arquivo, LocalDateTime inicio)
-            throws SQLException {
-        try (PreparedStatement ps = con.prepareStatement(SQL_ABRIR_IMPORTACAO, Statement.RETURN_GENERATED_KEYS)) {
-            ps.setInt(1, idUsuario);
-            ps.setString(2, arquivo.getFileName().toString());
-            ps.setTimestamp(3, Timestamp.valueOf(inicio));
-            ps.executeUpdate();
-            try (ResultSet keys = ps.getGeneratedKeys()) {
-                if (!keys.next()) {
-                    throw new SQLException("Não foi possível obter o idImportacao gerado.");
-                }
-                int id = keys.getInt(1);
-                con.commit();
-                return id;
+    private static int tamanhoColuna(Connection con, String tabela, String coluna) {
+        try (ResultSet rs = con.getMetaData().getColumns(con.getCatalog(), null, tabela, coluna)) {
+            if (rs.next()) {
+                return rs.getInt("COLUMN_SIZE");
             }
+        } catch (SQLException ignored) {
         }
+        return Integer.MAX_VALUE;
     }
 
-    private static void finalizar(Connection con, Integer idImportacao, Integer fkUsuarioLog,
-                                  Path arquivo, Resultado res) throws SQLException {
-        LocalDateTime fim = LocalDateTime.now();
+    private static String abreviar(String s, int max) {
+        if (s == null || s.length() <= max) {
+            return s;
+        }
+        return max > 3 ? s.substring(0, max - 3) + "..." : s.substring(0, max);
+    }
+
+    private static void finalizar(Connection con, Path arquivo, Resultado res) throws SQLException {
         String status = res.erroFatal != null ? "FALHA"
                 : res.erros > 0 ? "PARCIAL" : "SUCESSO";
 
-        if (idImportacao != null) {
-            try (PreparedStatement ps = con.prepareStatement(SQL_FECHAR_IMPORTACAO)) {
-                ps.setTimestamp(1, Timestamp.valueOf(fim));
-                ps.setInt(2, res.lidas);
-                ps.setInt(3, res.sucesso);
-                ps.setInt(4, res.erros);
-                ps.setString(5, status);
-                ps.setInt(6, idImportacao);
-                ps.executeUpdate();
-            }
-        }
-
         String resumo = String.format(
-                "Importação #%s de '%s' finalizada com status %s: %d linha(s) lida(s), %d com sucesso, %d com erro.",
-                idImportacao == null ? "-" : idImportacao.toString(),
+                "Importação de '%s' finalizada com status %s: %d linha(s) lida(s), %d com sucesso, %d com erro.",
                 arquivo.getFileName(), status, res.lidas, res.sucesso, res.erros);
         log(res.erroFatal != null ? "ERRO" : (res.erros > 0 ? "AVISO" : "INFO"), resumo);
 
         try (PreparedStatement ps = con.prepareStatement(SQL_LOG)) {
             for (EntradaLog l : LOGS) {
-                addLog(ps, l.nivel, l.mensagem, l.quando, fkUsuarioLog);
+                addLog(ps, l.nivel, l.mensagem, l.quando);
             }
             ps.executeBatch();
         }
@@ -262,12 +228,11 @@ public class ImportadorPlanilha {
     }
 
     private static void addLog(PreparedStatement ps, String nivel, String mensagem,
-                               LocalDateTime quando, Integer fkUsuario) throws SQLException {
-        ps.setString(1, nivel);
-        ps.setString(2, mensagem);
+                               LocalDateTime quando) throws SQLException {
+        ps.setString(1, abreviar(nivel, 10));
+        ps.setString(2, abreviar(mensagem, limiteMensagem));
         ps.setString(3, ORIGEM_LOG);
         ps.setTimestamp(4, Timestamp.valueOf(quando));
-        if (fkUsuario == null) ps.setNull(5, Types.INTEGER); else ps.setInt(5, fkUsuario);
         ps.addBatch();
     }
 
@@ -337,6 +302,14 @@ public class ImportadorPlanilha {
             }
             log("INFO", String.format("Leitura concluída: %d linha(s) lida(s), %d válida(s), %d rejeitada(s).",
                     res.lidas, destino.size(), res.erros));
+            if (truncadosTitulo > 0) {
+                log("AVISO", truncadosTitulo + " título(s) truncado(s) para " + limiteTitulo
+                        + " caracteres (tamanho da coluna dados_tratados.titulo).");
+            }
+            if (truncadosGeneros > 0) {
+                log("AVISO", truncadosGeneros + " gênero(s) truncado(s) para " + limiteGeneros
+                        + " caracteres (tamanho da coluna dados_tratados.generos).");
+            }
         }
     }
 
@@ -348,8 +321,9 @@ public class ImportadorPlanilha {
         if (r.titulo == null) {
             throw new IllegalArgumentException("Title vazio");
         }
-        if (r.titulo.length() > 300) {
-            throw new IllegalArgumentException("Title excede 300 caracteres");
+        if (r.titulo.length() > limiteTitulo) {
+            r.titulo = r.titulo.substring(0, limiteTitulo);
+            truncadosTitulo++;
         }
 
         r.globalmente = booleano(cel(row, idx, H_GLOBAL));
@@ -378,8 +352,9 @@ public class ImportadorPlanilha {
             generos = generos.replaceAll("[\\[\\]']", "").trim();
             r.generos = generos.isEmpty() ? null : generos;
         }
-        if (r.generos != null && r.generos.length() > 100) {
-            throw new IllegalArgumentException("Genre excede 100 caracteres");
+        if (r.generos != null && r.generos.length() > limiteGeneros) {
+            r.generos = r.generos.substring(0, limiteGeneros);
+            truncadosGeneros++;
         }
 
         r.palavrasChave = textoLimpo(cel(row, idx, H_KEYWORDS));
@@ -387,7 +362,7 @@ public class ImportadorPlanilha {
         return r;
     }
 
-    static void carregar(Connection con, int idImportacao, List<Registro> registros, Resultado res)
+    static void carregar(Connection con, List<Registro> registros, Resultado res)
             throws SQLException {
         int totalLotes = (registros.size() + BATCH_SIZE - 1) / BATCH_SIZE;
         log("INFO", "Inserindo " + registros.size() + " registro(s) em dados_tratados ("
@@ -399,7 +374,7 @@ public class ImportadorPlanilha {
                 int numLote = i / BATCH_SIZE + 1;
                 try {
                     for (Registro r : lote) {
-                        preencher(ps, idImportacao, r);
+                        preencher(ps, r);
                         ps.addBatch();
                     }
                     ps.executeBatch();
@@ -415,7 +390,7 @@ public class ImportadorPlanilha {
                     ps.clearBatch();
                     for (Registro r : lote) {
                         try {
-                            preencher(ps, idImportacao, r);
+                            preencher(ps, r);
                             ps.executeUpdate();
                             con.commit();
                             res.sucesso++;
@@ -429,18 +404,17 @@ public class ImportadorPlanilha {
         }
     }
 
-    private static void preencher(PreparedStatement ps, int idImportacao, Registro r) throws SQLException {
-        ps.setInt(1, idImportacao);
-        ps.setInt(2, r.linha);
-        ps.setString(3, r.titulo);
-        if (r.globalmente == null) ps.setNull(4, Types.BOOLEAN); else ps.setBoolean(4, r.globalmente);
-        if (r.lancamento == null) ps.setNull(5, Types.DATE); else ps.setDate(5, Date.valueOf(r.lancamento));
-        ps.setLong(6, r.horas);
-        if (r.numAvaliacoes == null) ps.setNull(7, Types.INTEGER); else ps.setInt(7, r.numAvaliacoes);
-        if (r.nota == null) ps.setNull(8, Types.INTEGER); else ps.setInt(8, r.nota);
-        ps.setString(9, r.generos);
-        ps.setString(10, r.palavrasChave);
-        ps.setString(11, r.descricao);
+    private static void preencher(PreparedStatement ps, Registro r) throws SQLException {
+        ps.setInt(1, r.linha);
+        ps.setString(2, r.titulo);
+        if (r.globalmente == null) ps.setNull(3, Types.BOOLEAN); else ps.setBoolean(3, r.globalmente);
+        if (r.lancamento == null) ps.setNull(4, Types.DATE); else ps.setDate(4, Date.valueOf(r.lancamento));
+        ps.setLong(5, r.horas);
+        if (r.numAvaliacoes == null) ps.setNull(6, Types.INTEGER); else ps.setInt(6, r.numAvaliacoes);
+        if (r.nota == null) ps.setNull(7, Types.INTEGER); else ps.setInt(7, r.nota);
+        ps.setString(8, r.generos);
+        ps.setString(9, r.palavrasChave);
+        ps.setString(10, r.descricao);
     }
 
     private static Cell cel(Row row, Map<String, Integer> idx, String cabecalho) {
